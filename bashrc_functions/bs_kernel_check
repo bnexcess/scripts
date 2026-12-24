@@ -1,0 +1,940 @@
+[22:08:20] bnelson@mellon-login01 ~ $ cat dotfiles/bin/bs_kernel_check 
+#!/bin/bash
+
+# ============================================================
+# INC-1080 - Kernel Patching Readiness Check
+# DirtyWrap - CVE-2026-145930
+#
+# Supported operating systems:
+#   CentOS 7
+#   Rocky Linux 9
+#
+# READ ONLY:
+#   Does not install packages.
+#   Does not change the default kernel.
+#   Does not reboot the server.
+#
+# Already patched servers receive a short report.
+# ============================================================
+
+export LC_ALL=C
+
+# ------------------------------------------------------------
+# Kernel matrix
+# Update these values for future patching campaigns.
+# ------------------------------------------------------------
+
+INCIDENT="INC-1080"
+CVE="CVE-2026-145930"
+
+EL7_TARGET="6.18.68-3.el7.iworx.x86_64"
+EL9_TARGET="5.14.0-741.38.1.el9_9.0.1.x86_64"
+
+# ------------------------------------------------------------
+# Colors
+# ------------------------------------------------------------
+
+GREEN=$'\033[1;32m'
+RED=$'\033[1;31m'
+YELLOW=$'\033[1;33m'
+CYAN=$'\033[1;36m'
+WHITE=$'\033[1;37m'
+RESET=$'\033[0m'
+
+if [[ ! -t 1 || -n "${NO_COLOR:-}" ]]; then
+    GREEN=""
+    RED=""
+    YELLOW=""
+    CYAN=""
+    WHITE=""
+    RESET=""
+fi
+
+# ------------------------------------------------------------
+# Formatting functions
+# ------------------------------------------------------------
+
+section() {
+    printf "\n${CYAN}%s${RESET}\n" \
+        "================================================================"
+    printf "${WHITE} %s${RESET}\n" "$1"
+    printf "${CYAN}%s${RESET}\n" \
+        "================================================================"
+}
+
+status() {
+    printf "%-28s %b\n" "$1" "$2"
+}
+
+command_output() {
+    printf "    ${GREEN}%s${RESET}\n" "$1"
+}
+
+# ------------------------------------------------------------
+# RPM kernel version comparison
+#
+# Returns through stdout:
+#   -1 = older
+#    0 = equal
+#    1 = newer
+# ------------------------------------------------------------
+
+kernel_compare() {
+    local first="${1%.x86_64}"
+    local second="${2%.x86_64}"
+
+    if ! [[ "$first" =~ ^[a-zA-Z0-9._+-]+$ &&
+            "$second" =~ ^[a-zA-Z0-9._+-]+$ ]]; then
+        return 1
+    fi
+
+    rpm --eval \
+        "%{lua:print(rpm.vercmp(\"$first\",\"$second\"))}"
+}
+
+# ------------------------------------------------------------
+# Confirm kernel belongs to the expected OS family.
+# ------------------------------------------------------------
+
+valid_kernel_family() {
+
+    case "$OS" in
+
+        EL7)
+            [[ "$1" == *.el7.iworx.x86_64 ]]
+            ;;
+
+        EL9)
+            [[ "$1" =~ \.el9([_.][0-9]+)*\.x86_64$ ]]
+            ;;
+
+        *)
+            return 1
+            ;;
+
+    esac
+}
+
+# ------------------------------------------------------------
+# Determine whether a kernel meets the target.
+# ------------------------------------------------------------
+
+kernel_meets_target() {
+
+    local result
+
+    valid_kernel_family "$1" || return 1
+
+    # Exact match does not require version comparison.
+    if [[ "$1" == "$TARGET" ]]; then
+        return 0
+    fi
+
+    result=$(kernel_compare "$1" "$TARGET") || return 1
+
+    [[ "$result" == "0" || "$result" == "1" ]]
+}
+
+# ------------------------------------------------------------
+# Basic server information
+# ------------------------------------------------------------
+
+HOST=$(hostname -f 2>/dev/null || hostname)
+RELEASE=$(cat /etc/redhat-release 2>/dev/null)
+RUNNING=$(uname -r)
+ARCH=$(uname -m)
+
+# ------------------------------------------------------------
+# Determine operating system and target kernel.
+# ------------------------------------------------------------
+
+case "$RELEASE" in
+
+    "CentOS Linux release 7."*)
+
+        OS="EL7"
+        TARGET="$EL7_TARGET"
+        REBOOT_CMD="kexec_reboot"
+
+        ;;
+
+    "Rocky Linux release 9."*)
+
+        OS="EL9"
+        TARGET="$EL9_TARGET"
+        REBOOT_CMD="systemctl reboot"
+
+        ;;
+
+    *)
+
+        section "UNSUPPORTED OPERATING SYSTEM"
+
+        status "Hostname:" "$HOST"
+        status "Operating system:" "$RELEASE"
+        status "Running kernel:" "$RUNNING"
+
+        echo
+        echo "This server is not covered by the kernel matrix."
+        echo
+
+        exit 1
+
+        ;;
+
+esac
+
+# ------------------------------------------------------------
+# Verify architecture.
+# ------------------------------------------------------------
+
+if [[ "$ARCH" != "x86_64" ]]; then
+
+    section "UNSUPPORTED ARCHITECTURE"
+
+    status "Hostname:" "$HOST"
+    status "Architecture:" "$ARCH"
+
+    echo
+    echo "The kernel matrix only covers x86_64 systems."
+    echo
+
+    exit 1
+
+fi
+
+# ------------------------------------------------------------
+# Verify RPM version comparison when needed.
+# ------------------------------------------------------------
+
+if [[ "$RUNNING" != "$TARGET" ]]; then
+
+    if ! command -v rpm >/dev/null 2>&1; then
+        echo "ERROR: rpm command not found."
+        exit 1
+    fi
+
+    if [[ "$(kernel_compare 1.0 2.0)" != "-1" ]]; then
+        echo "ERROR: RPM version comparison is unavailable."
+        exit 1
+    fi
+
+fi
+
+# ------------------------------------------------------------
+# Initial report
+# ------------------------------------------------------------
+
+section "$INCIDENT - KERNEL PATCHING CHECK"
+
+status "Hostname:" "$HOST"
+status "Date:" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+status "Operating system:" "$RELEASE"
+status "Kernel family:" "$OS"
+status "Vulnerability:" "$CVE"
+status "Required kernel:" "$TARGET"
+
+# ============================================================
+# EARLY EXIT - ALREADY PATCHED
+#
+# Do not perform additional checks if the server is already
+# running the target kernel or a newer supported kernel.
+# ============================================================
+
+if kernel_meets_target "$RUNNING"; then
+
+    status "Running kernel:" "${GREEN}${RUNNING}${RESET}"
+
+    echo
+
+    status "Patch status:" "${GREEN}PATCHED${RESET}"
+    status "Installation required:" "${GREEN}NO${RESET}"
+    status "Staging required:" "${GREEN}NO${RESET}"
+    status "Reboot required:" "${GREEN}NO${RESET}"
+
+    echo
+
+    printf "${GREEN}%s${RESET}\n" \
+        "Server is already running the required kernel or newer."
+
+    echo "No further patching action required."
+    echo "Mark this host done in the $INCIDENT tracker."
+
+    echo
+
+    exit 0
+
+fi
+
+# ============================================================
+# FULL CHECK - SERVER REQUIRES PATCHING
+# ============================================================
+
+status "Running kernel:" "${RED}${RUNNING}${RESET}"
+status "Patch status:" "${RED}NOT PATCHED${RESET}"
+
+# ------------------------------------------------------------
+# Requirements for staging checks
+# ------------------------------------------------------------
+
+if [[ "$EUID" -ne 0 ]]; then
+
+    echo
+    echo "ERROR: Run as root to complete the staging checks."
+    exit 1
+
+fi
+
+for cmd in rpm grubby; do
+
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+
+        echo
+        echo "ERROR: Required command missing: $cmd"
+        exit 1
+
+    fi
+
+done
+
+if [[ "$(kernel_compare 1.0 2.0)" != "-1" ]]; then
+    echo "ERROR: RPM version comparison is unavailable."
+    exit 1
+fi
+
+# ------------------------------------------------------------
+# Determine default boot kernel
+# ------------------------------------------------------------
+
+DEFAULT_PATH=$(grubby --default-kernel 2>/dev/null)
+GRUBBY_RC=$?
+
+DEFAULT="${DEFAULT_PATH##*/}"
+DEFAULT="${DEFAULT#vmlinuz-}"
+
+if [[ "$GRUBBY_RC" -ne 0 ||
+      -z "$DEFAULT" ||
+      "$DEFAULT_PATH" != */vmlinuz-* ]]; then
+
+    DEFAULT="UNKNOWN"
+
+fi
+
+if kernel_meets_target "$DEFAULT"; then
+
+    status "Default boot kernel:" \
+        "${GREEN}${DEFAULT}${RESET}"
+
+else
+
+    status "Default boot kernel:" \
+        "${YELLOW}${DEFAULT}${RESET}"
+
+fi
+
+# ------------------------------------------------------------
+# Initialize kernel tracking variables.
+# ------------------------------------------------------------
+
+BEST=""
+BEST_READY=""
+BEST_READY_IMAGE=""
+
+TARGET_INSTALLED=0
+TARGET_READY=0
+TARGET_IMAGE_PRESENT=0
+
+DEFAULT_READY=0
+
+# ------------------------------------------------------------
+# Installed kernel packages
+# ------------------------------------------------------------
+
+section "INSTALLED KERNEL PACKAGES"
+
+PACKAGE_LIST=$(rpm -qa \
+    --qf '%{NAME}\t%{VERSION}-%{RELEASE}.%{ARCH}\n' \
+    'kernel' \
+    'kernel-core' \
+    'kernel-ml' \
+    'kernel-lt' \
+    'kernel-iworx' 2>/dev/null)
+
+if [[ -n "$PACKAGE_LIST" ]]; then
+
+    printf '%s\n' "$PACKAGE_LIST" |
+        sort -V |
+        awk -F '\t' '{printf "%-20s %s\n",$1,$2}'
+
+else
+
+    echo "No matching kernel packages found."
+
+fi
+
+# ------------------------------------------------------------
+# Check installed packages independently of boot images.
+#
+# This detects installed packages with missing boot files.
+# ------------------------------------------------------------
+
+while IFS=$'\t' read -r package kernel; do
+
+    [[ -z "$kernel" ]] && continue
+
+    if [[ "$kernel" == "$TARGET" ]]; then
+        TARGET_INSTALLED=1
+    fi
+
+    if kernel_meets_target "$kernel"; then
+
+        if [[ -z "$BEST" ]] ||
+           [[ "$(kernel_compare "$kernel" "$BEST")" == "1" ]]; then
+
+            BEST="$kernel"
+
+        fi
+
+    fi
+
+done <<< "$PACKAGE_LIST"
+
+# ------------------------------------------------------------
+# Inspect installed boot kernels.
+# ------------------------------------------------------------
+
+section "INSTALLED BOOT KERNELS"
+
+printf "%-43s %-14s %s\n" \
+    "KERNEL" "STATUS" "BOOT STATE"
+
+printf "%s\n" \
+    "----------------------------------------------------------------"
+
+shopt -s nullglob
+
+for image in /boot/vmlinuz-*; do
+
+    kernel="${image##*/}"
+    kernel="${kernel#vmlinuz-}"
+
+    # Ignore rescue kernels.
+    [[ "$kernel" == 0-rescue-* ]] && continue
+
+    flags=""
+    problems=""
+    ready=1
+
+    # --------------------------------------------------------
+    # Identify running, default and target kernels.
+    # --------------------------------------------------------
+
+    [[ "$kernel" == "$RUNNING" ]] &&
+        flags="${flags}[RUNNING] "
+
+    [[ "$kernel" == "$DEFAULT" ]] &&
+        flags="${flags}[DEFAULT] "
+
+    if [[ "$kernel" == "$TARGET" ]]; then
+
+        flags="${flags}[TARGET] "
+        TARGET_IMAGE_PRESENT=1
+
+    fi
+
+    # --------------------------------------------------------
+    # Verify kernel image ownership.
+    # --------------------------------------------------------
+
+    if ! rpm -qf "$image" >/dev/null 2>&1; then
+
+        ready=0
+        problems="${problems}[NO RPM OWNER] "
+
+    fi
+
+    # --------------------------------------------------------
+    # Verify kernel image.
+    # --------------------------------------------------------
+
+    if [[ ! -s "$image" ]]; then
+
+        ready=0
+        problems="${problems}[INVALID IMAGE] "
+
+    fi
+
+    # --------------------------------------------------------
+    # Verify initramfs.
+    # --------------------------------------------------------
+
+    if [[ ! -s "/boot/initramfs-${kernel}.img" ]]; then
+
+        ready=0
+        problems="${problems}[MISSING INITRAMFS] "
+
+    fi
+
+    # --------------------------------------------------------
+    # Verify kernel modules.
+    # --------------------------------------------------------
+
+    if [[ ! -d "/lib/modules/${kernel}" ]]; then
+
+        ready=0
+        problems="${problems}[MISSING MODULES] "
+
+    fi
+
+    # --------------------------------------------------------
+    # Verify GRUB boot entry.
+    # --------------------------------------------------------
+
+    bootinfo=$(grubby --info="$image" 2>/dev/null)
+    bootinfo_rc=$?
+
+    if [[ "$bootinfo_rc" -ne 0 ||
+          -z "$bootinfo" ]] ||
+       ! grep -q '^kernel=' <<< "$bootinfo"; then
+
+        ready=0
+        problems="${problems}[NO GRUB ENTRY] "
+
+    fi
+
+    # --------------------------------------------------------
+    # Track target kernel readiness.
+    # --------------------------------------------------------
+
+    if [[ "$kernel" == "$TARGET" &&
+          "$ready" -eq 1 ]]; then
+
+        TARGET_READY=1
+
+    fi
+
+    # --------------------------------------------------------
+    # Track default kernel readiness.
+    # --------------------------------------------------------
+
+    if [[ "$kernel" == "$DEFAULT" &&
+          "$ready" -eq 1 ]]; then
+
+        DEFAULT_READY=1
+
+    fi
+
+    # --------------------------------------------------------
+    # Ignore unrelated kernel families.
+    # --------------------------------------------------------
+
+    if ! valid_kernel_family "$kernel"; then
+
+        printf "%-43s ${YELLOW}%-14s${RESET} %s\n" \
+            "$kernel" "OTHER" "$flags $problems"
+
+        continue
+
+    fi
+
+    # --------------------------------------------------------
+    # Check whether installed kernel is patched.
+    # --------------------------------------------------------
+
+    if kernel_meets_target "$kernel"; then
+
+        if [[ -z "$BEST" ]] ||
+           [[ "$(kernel_compare "$kernel" "$BEST")" == "1" ]]; then
+
+            BEST="$kernel"
+
+        fi
+
+        if [[ "$ready" -eq 1 ]]; then
+
+            printf "%-43s ${GREEN}%-14s${RESET} %s\n" \
+                "$kernel" "PATCHED" "$flags"
+
+            if [[ -z "$BEST_READY" ]] ||
+               [[ "$(kernel_compare "$kernel" "$BEST_READY")" == "1" ]]; then
+
+                BEST_READY="$kernel"
+                BEST_READY_IMAGE="$image"
+
+            fi
+
+        else
+
+            printf "%-43s ${RED}%-14s${RESET} %s\n" \
+                "$kernel" "INCOMPLETE" "$flags $problems"
+
+        fi
+
+    else
+
+        printf "%-43s ${RED}%-14s${RESET} %s\n" \
+            "$kernel" "OUTDATED" "$flags $problems"
+
+    fi
+
+done
+
+shopt -u nullglob
+
+# ------------------------------------------------------------
+# Check available boot partition space.
+# ------------------------------------------------------------
+
+section "BOOT FILESYSTEM"
+
+df -h /boot
+
+# ------------------------------------------------------------
+# Verify approved reboot method.
+# ------------------------------------------------------------
+
+section "REBOOT METHOD"
+
+if [[ "$OS" == "EL7" ]]; then
+
+    if command -v kexec_reboot >/dev/null 2>&1; then
+
+        status "Reboot method:" \
+            "${GREEN}kexec_reboot${RESET}"
+
+        status "Helper location:" \
+            "$(command -v kexec_reboot)"
+
+    else
+
+        status "Reboot method:" \
+            "${RED}kexec_reboot NOT FOUND${RESET}"
+
+        REBOOT_CMD=""
+
+    fi
+
+else
+
+    if command -v systemctl >/dev/null 2>&1; then
+
+        status "Reboot method:" \
+            "${GREEN}systemctl reboot${RESET}"
+
+    else
+
+        status "Reboot method:" \
+            "${RED}systemctl NOT FOUND${RESET}"
+
+        REBOOT_CMD=""
+
+    fi
+
+fi
+
+# ------------------------------------------------------------
+# Final assessment
+# ------------------------------------------------------------
+
+section "KERNEL PATCHING ASSESSMENT"
+
+status "Required kernel:" "$TARGET"
+status "Running kernel:" "$RUNNING"
+status "Default kernel:" "$DEFAULT"
+status "Newest qualifying kernel:" "${BEST:-NOT FOUND}"
+status "Boot-ready patched kernel:" "${BEST_READY:-NOT FOUND}"
+
+if [[ "$TARGET_INSTALLED" -eq 1 ]]; then
+
+    status "Target package installed:" "${GREEN}YES${RESET}"
+
+else
+
+    status "Target package installed:" "${YELLOW}NO${RESET}"
+
+fi
+
+if [[ "$TARGET_IMAGE_PRESENT" -eq 1 ]]; then
+
+    status "Target boot image present:" "${GREEN}YES${RESET}"
+
+else
+
+    status "Target boot image present:" "${YELLOW}NO${RESET}"
+
+fi
+
+if [[ "$TARGET_READY" -eq 1 ]]; then
+
+    status "Target boot ready:" "${GREEN}YES${RESET}"
+
+else
+
+    status "Target boot ready:" "${YELLOW}NO${RESET}"
+
+fi
+
+# ------------------------------------------------------------
+# Display reboot commands.
+# ------------------------------------------------------------
+
+print_reboot() {
+
+    local selected="$1"
+
+    echo
+    echo "Confirm the default boot kernel:"
+    echo
+
+    command_output "grubby --default-kernel"
+
+    echo
+    echo "Expected output:"
+    echo "    /boot/vmlinuz-$selected"
+
+    if [[ -n "$REBOOT_CMD" ]]; then
+
+        echo
+        echo "Once the expected default is confirmed,"
+        echo "record the time and reboot:"
+        echo
+
+        command_output "date"
+        command_output "$REBOOT_CMD"
+
+    else
+
+        echo
+        printf "${RED}%s${RESET}\n" \
+            "The approved reboot command is unavailable."
+
+        echo "Confirm the reboot method with Operations."
+
+    fi
+
+    echo
+    echo "After the server returns:"
+    echo
+
+    command_output "uname -r"
+
+    echo
+    echo "Expected running kernel:"
+    echo "    $selected"
+
+}
+
+# ============================================================
+# CASE 1: Patched kernel installed and staged.
+# ============================================================
+
+if kernel_meets_target "$DEFAULT" &&
+   [[ "$DEFAULT_READY" -eq 1 ]]; then
+
+    echo
+
+    printf "${GREEN}[STAGED]${RESET} "
+    echo "Patched kernel is installed and configured as default."
+
+    echo
+
+    status "Installation required:" "${GREEN}NO${RESET}"
+    status "Staging required:" "${GREEN}NO${RESET}"
+    status "Reboot required:" "${YELLOW}YES${RESET}"
+
+    section "REQUIRED COMMANDS"
+
+    print_reboot "$DEFAULT"
+
+# ============================================================
+# CASE 2: Patched kernel installed but not staged.
+# ============================================================
+
+elif [[ -n "$BEST_READY" ]]; then
+
+    echo
+
+    printf "${YELLOW}[NOT STAGED]${RESET} "
+    echo "Patched kernel is installed but is not the default."
+
+    echo
+
+    status "Installation required:" "${GREEN}NO${RESET}"
+    status "Staging required:" "${YELLOW}YES${RESET}"
+    status "Reboot required:" "${YELLOW}YES${RESET}"
+
+    # Prefer the newest boot-ready qualifying kernel.
+    SELECTED="$BEST_READY"
+    SELECTED_IMAGE="$BEST_READY_IMAGE"
+
+    section "REQUIRED COMMANDS"
+
+    echo "Set the patched kernel as the default:"
+    echo
+
+    command_output "grubby --set-default=$SELECTED_IMAGE"
+
+    print_reboot "$SELECTED"
+
+# ============================================================
+# CASE 3: Patched kernel installed but incomplete.
+# ============================================================
+
+elif [[ -n "$BEST" ]]; then
+
+    echo
+
+    printf "${RED}[INCOMPLETE]${RESET} "
+    echo "A qualifying kernel was found but failed boot checks."
+
+    echo
+
+    status "Installation required:" "${YELLOW}REVIEW${RESET}"
+    status "Staging required:" "${YELLOW}REVIEW${RESET}"
+    status "Reboot required:" "${RED}DO NOT REBOOT${RESET}"
+
+    echo
+    echo "Investigate missing boot files or boot entries."
+    echo "Do not reboot until the issue is resolved."
+
+    section "INVESTIGATION COMMANDS"
+
+    command_output "df -h /boot /"
+    command_output "ls -lh /boot/vmlinuz-*"
+    command_output "ls -lh /boot/initramfs-*"
+    command_output "ls -ld /lib/modules/*"
+    command_output "grubby --info=ALL"
+    command_output "rpm -qa | grep '^kernel' | sort -V"
+
+    echo
+    echo "Escalate to Operations if necessary."
+
+# ============================================================
+# CASE 4: Rocky 9 kernel not installed.
+# ============================================================
+
+elif [[ "$OS" == "EL9" ]]; then
+
+    echo
+
+    printf "${RED}[NOT INSTALLED]${RESET} "
+    echo "Required Rocky 9 kernel was not found."
+
+    echo
+
+    status "Installation required:" "${YELLOW}YES${RESET}"
+    status "Staging required:" "${YELLOW}YES${RESET}"
+    status "Reboot required:" "${YELLOW}YES${RESET}"
+
+    section "REQUIRED COMMANDS"
+
+    echo "Check available disk space:"
+    echo
+
+    command_output "df -h /boot /"
+
+    echo
+    echo "Check the security repository:"
+    echo
+
+    command_output "dnf repolist --all | grep -i security"
+
+    echo
+    echo "Install the patched kernel:"
+    echo
+
+    command_output "dnf update --enablerepo=security kernel"
+
+    echo
+    echo "Verify installation and default kernel:"
+    echo
+
+    command_output "rpm -q kernel kernel-core"
+    command_output "grubby --default-kernel"
+
+    echo
+    echo "Rerun this script to verify staging:"
+    echo
+
+    printf "    ${GREEN}bash %q${RESET}\n" "$0"
+
+    echo
+    echo "Once the script reports STAGED:"
+    echo
+
+    command_output "date"
+    command_output "systemctl reboot"
+
+    echo
+    echo "After the server returns:"
+    echo
+
+    command_output "uname -r"
+
+    echo
+    echo "Required kernel or newer:"
+    echo "    $TARGET"
+
+# ============================================================
+# CASE 5: CentOS 7 kernel unexpectedly missing.
+# ============================================================
+
+else
+
+    echo
+
+    printf "${RED}[NOT INSTALLED]${RESET} "
+    echo "Required CentOS 7 kernel was not found."
+
+    echo
+
+    status "Installation required:" "${YELLOW}YES${RESET}"
+    status "Staging required:" "${YELLOW}YES${RESET}"
+    status "Reboot required:" "${RED}DO NOT REBOOT${RESET}"
+
+    echo
+    echo "The $INCIDENT runbook indicates that the patched"
+    echo "kernel should already be installed on CentOS 7 hosts."
+
+    echo
+    echo "Confirm the approved package and repository"
+    echo "with Operations before proceeding."
+
+    section "INVESTIGATION COMMANDS"
+
+    command_output "df -h /boot /"
+    command_output "ls -lh /boot/vmlinuz-*"
+    command_output "rpm -qa | grep '^kernel' | sort -V"
+    command_output "grubby --info=ALL"
+
+    command_output \
+        "yum list available 'kernel*' --showduplicates | grep '${TARGET%.x86_64}'"
+
+fi
+
+# ------------------------------------------------------------
+# Maintenance reminders
+#
+# Only displayed on servers requiring patching.
+# ------------------------------------------------------------
+
+section "MAINTENANCE REMINDERS"
+
+echo "  1. Claim the host and cluster in the tracker."
+echo "  2. Notify @oc-onshift before rebooting."
+echo "     @oc-onshift please ignore alerts for host $HOST, doing reboots"
+echo "  3. Drain the affected web node if applicable."
+echo "  4. Follow the approved cluster reboot order."
+echo "  5. Verify the running kernel after reboot."
+echo "  6. Verify services and website functionality."
+echo "  7. Update the tracker, case and monitoring team."
+
+echo
+
+printf "${CYAN}%s${RESET}\n" \
+    "================================================================"
+
+echo "Read-only check complete. No changes were made."
+echo
+
+exit 0
